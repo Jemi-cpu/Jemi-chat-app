@@ -1,0 +1,129 @@
+# ==============================================================================
+# PeerWire CI/CD Pipeline (GitHub Actions)
+# ==============================================================================
+# Automatically tests code changes (CI), builds & smoke-tests the Docker server
+# image (Continuous Delivery), and optionally deploys to your Cloud VM (CD).
+
+name: PeerWire CI/CD Pipeline
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+# Cancel older in-progress runs on the same branch when new code is pushed
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # ----------------------------------------------------------------------------
+  # STAGE 1: Continuous Integration (CI) — Syntax Check & Automated Tests
+  # ----------------------------------------------------------------------------
+  ci:
+    name: CI (Python ${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.12"]
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Verify no .env secret file is committed
+        run: |
+          if git ls-files --error-unmatch .env >/dev/null 2>&1; then
+            echo "ERROR: .env must not be committed to Git!"
+            exit 1
+          fi
+
+      - name: Compile-check Python source files
+        run: python -m compileall -q src tests tools
+
+      - name: Run unit and TCP integration tests
+        run: python -m unittest discover -s tests -v
+
+  # ----------------------------------------------------------------------------
+  # STAGE 2: Continuous Delivery — Build & Smoke-Test Docker Image
+  # ----------------------------------------------------------------------------
+  docker-build:
+    name: Build & Smoke-Test Server Container
+    needs: ci
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Build PeerWire server Docker image
+        run: docker build -f deploy/Dockerfile -t peerwire-server:ci .
+
+      - name: Smoke-test container TCP port 5000
+        run: |
+          docker run -d --name peerwire-smoke -p 5000:5000 peerwire-server:ci
+          trap 'docker rm -f peerwire-smoke >/dev/null 2>&1 || true' EXIT
+          python3 -c '
+          import socket, time
+          for attempt in range(15):
+              try:
+                  with socket.create_connection(("127.0.0.1", 5000), timeout=1) as s:
+                      print("TCP handshake succeeded on 127.0.0.1:5000")
+                      break
+              except OSError:
+                  time.sleep(0.5)
+          else:
+              raise SystemExit("Server failed to accept TCP connections on port 5000")
+          '
+
+  # ----------------------------------------------------------------------------
+  # STAGE 3: Continuous Deployment (CD) — Deploy to Cloud VM via SSH
+  # ----------------------------------------------------------------------------
+  # Runs only on pushes to main when GitHub Variable ENABLE_CD is set to "true".
+  # Required GitHub Secrets: DEPLOY_HOST, DEPLOY_USER, DEPLOY_SSH_KEY
+  # Optional GitHub Variable: DEPLOY_APP_DIR (defaults to ~/Jemi-chat-app)
+  deploy:
+    name: Deploy to Cloud VM
+    needs: [ci, docker-build]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.ENABLE_CD == 'true'
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Deploy latest main branch and restart systemd service
+        env:
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_APP_DIR: ${{ vars.DEPLOY_APP_DIR || '~/Jemi-chat-app' }}
+        run: |
+          if [ -z "$DEPLOY_HOST" ] || [ -z "$DEPLOY_USER" ] || [ -z "$DEPLOY_SSH_KEY" ]; then
+            echo "Missing DEPLOY_HOST, DEPLOY_USER, or DEPLOY_SSH_KEY secret."
+            exit 1
+          fi
+
+          mkdir -p ~/.ssh
+          trap 'rm -f ~/.ssh/deploy_key' EXIT
+          printf '%s\n' "$DEPLOY_SSH_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          ssh-keyscan -H "$DEPLOY_HOST" >> ~/.ssh/known_hosts 2>/dev/null
+
+          ssh -i ~/.ssh/deploy_key "${DEPLOY_USER}@${DEPLOY_HOST}" bash -s <<EOF
+            set -e
+            cd ${DEPLOY_APP_DIR}
+            git fetch origin main
+            git checkout main
+            git pull --ff-only origin main
+            sudo systemctl restart peerwire.service
+            sudo systemctl is-active --quiet peerwire.service
+            echo "PeerWire deployment succeeded and peerwire.service is active."
+          EOF

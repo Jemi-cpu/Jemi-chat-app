@@ -109,3 +109,23 @@ To submit 100% complete evidence for Mr. Thomas:
    * Client 1 (e.g., Alice) typing a message.
    * Client 2 (e.g., Bob) receiving that message in real-time.
    * The top header badge clearly showing the Cloud Public IP and local ephemeral ports.
+
+---
+
+## Automated CI/CD Pipeline (GitHub Actions)
+
+The repository includes a GitHub Actions pipeline at `.github/workflows/ci-cd.yml` that runs on every push or pull request to `main`:
+
+1. **CI (`ci`):** Checks that `.env` is not committed, compiles all Python files (`src/`, `tests/`, `tools/`), and runs the 17 automated tests (`python -m unittest discover -s tests -v`) across Python 3.10 and 3.12.
+2. **Container Build (`docker-build`):** Builds `deploy/Dockerfile` and verifies the container accepts TCP connections on port `5000`.
+3. **CD (`deploy`, optional):** On pushes to `main`, automatically SSHs into your cloud VM, pulls `main`, and restarts `peerwire.service`.
+
+### Enabling Automatic Cloud Deployment
+In your GitHub repository go to **Settings → Secrets and variables → Actions**:
+* **Secrets:**
+  * `DEPLOY_HOST`: Public IPv4 address of your cloud VM.
+  * `DEPLOY_USER`: SSH username (e.g., `ubuntu` or `azureuser`).
+  * `DEPLOY_SSH_KEY`: Private SSH key matching the VM's authorized key.
+* **Variables:**
+  * `ENABLE_CD`: Set to `true` to turn on automatic deployment.
+  * `DEPLOY_APP_DIR` *(optional)*: Repo folder on the VM (defaults to `~/Jemi-chat-app`).
