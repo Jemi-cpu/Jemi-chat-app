@@ -37,6 +37,7 @@ from protocol import (  # noqa: E402
     FrameDecoder,
     FrameTooLarge,
     ProtocolError,
+    encode_frame,
     parse_payload,
     send_message,
     MAX_MESSAGE_CHARS,
@@ -314,13 +315,18 @@ class PeerWireServer:
             self._error(sender, f"unknown message type {str(mtype)[:30]!r}")
 
     def _send(self, session: ClientSession, payload: dict) -> None:
-        """Send to one client; a client whose send fails or times out is dropped."""
-        if not send_message(session.sock, payload):
-            logger.warning(f"[SEND FAILED] '{session.username}' not accepting data; dropping")
+        """Send to one client; a stalled client that times out is woken and dropped."""
+        try:
+            session.sock.sendall(encode_frame(payload))
+        except TimeoutError:
+            logger.warning(f"[SEND FAILED] '{session.username}' send timed out; dropping")
             try:
                 session.sock.shutdown(socket.SHUT_RDWR)  # wakes its recv() thread
             except OSError:
                 pass
+        except OSError:
+            # Peer already closed or reset; its recv() loop handles teardown cleanly.
+            logger.warning(f"[SEND FAILED] '{session.username}' not accepting data; dropping")
 
     def _broadcast_chat(self, sender: str, room: str, content: str):
         payload = {"type": MSG_BROADCAST, "sender": sender, "room": room,
