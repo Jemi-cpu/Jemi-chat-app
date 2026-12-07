@@ -11,6 +11,7 @@ Features:
 """
 
 import argparse
+import getpass
 import sys
 import os
 import socket
@@ -25,6 +26,7 @@ from protocol import (
     recv_message,
     send_message,
     MSG_REGISTER,
+    MSG_LOGIN,
     MSG_REGISTER_ACK,
     MSG_REGISTER_FAIL,
     MSG_BROADCAST,
@@ -79,6 +81,12 @@ def receiver_loop(sock: socket.socket, stop_event: threading.Event, my_username:
             elif m_type == MSG_PONG:
                 print("\n[*] PONG received\n> ", end="", flush=True)
 
+            elif m_type == "HISTORY":
+                room = msg.get("room", "#general")
+                lines = [f"  [{m.get('timestamp', '')}] {m.get('sender')}: {m.get('content')}" for m in msg.get("messages", [])]
+                if lines:
+                    print(f"\n[*] Recent history in {room}:\n" + "\n".join(lines) + "\n> ", end="", flush=True)
+
             elif m_type == MSG_USER_LIST:
                 users = msg.get("users", [])
                 user_strs = [f"{u['username']} (Port {u['port']})" for u in users]
@@ -94,6 +102,8 @@ def main():
     parser.add_argument("--host", help="server IP or hostname")
     parser.add_argument("--port", type=int, help="server TCP port (default 5000)")
     parser.add_argument("--user", help="username")
+    parser.add_argument("--password", help="account password (min 4 characters)")
+    parser.add_argument("--login", action="store_true", help="log into an existing account instead of registering")
     args = parser.parse_args()
 
     print("=" * 55)
@@ -102,10 +112,23 @@ def main():
 
     host = args.host or input("Server Host [127.0.0.1]: ").strip() or "127.0.0.1"
     port_input = str(args.port) if args.port else (input("Server Port [5000]: ").strip() or "5000")
+    if args.login:
+        auth_type = MSG_LOGIN
+    elif args.user and args.password:
+        auth_type = MSG_REGISTER
+    else:
+        mode_in = input("Mode - (r)egister or (l)ogin [r]: ").strip().lower()
+        auth_type = MSG_LOGIN if mode_in in ("l", "login") else MSG_REGISTER
     username = args.user or input("Enter your username: ").strip()
+    if args.password is not None:
+        password = args.password
+    elif sys.stdin.isatty():
+        password = getpass.getpass("Enter your password (min 4 chars): ")
+    else:
+        password = input("Enter your password (min 4 chars): ").strip()
 
-    if not username:
-        print("Username cannot be empty.")
+    if not username or not password:
+        print("Username and password cannot be empty.")
         return
 
     try:
@@ -127,8 +150,8 @@ def main():
         print(f"[-] Could not connect to server: {e}")
         return
 
-    # Register username
-    send_message(sock, {"type": MSG_REGISTER, "username": username})
+    # Authenticate (REGISTER or LOGIN)
+    send_message(sock, {"type": auth_type, "username": username, "password": password})
     resp = recv_message(sock)
 
     if not resp or resp.get("type") != MSG_REGISTER_ACK:

@@ -51,6 +51,7 @@ def main():
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=5000)
     ap.add_argument("--user", default="framing_demo")
+    ap.add_argument("--password", default="demo_pass")
     a = ap.parse_args()
 
     s = socket.create_connection((a.host, a.port))
@@ -58,7 +59,7 @@ def main():
     print(f"Connected {s.getsockname()} -> {s.getpeername()}")
 
     # 1. COMBINED: REGISTER + PING + USER_LIST in ONE send() call
-    combined = (encode_frame({"type": "REGISTER", "username": a.user})
+    combined = (encode_frame({"type": "REGISTER", "username": a.user, "password": a.password})
                 + encode_frame({"type": "PING", "id": 1})
                 + encode_frame({"type": "USER_LIST"}))
     print(f"\n[1] Sending 3 frames in a single send() ({len(combined)} bytes)")

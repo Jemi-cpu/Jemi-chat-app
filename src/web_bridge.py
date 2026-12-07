@@ -89,6 +89,15 @@ HTML_PAGE = r"""<!doctype html>
   .btn:disabled { opacity: 0.55; cursor: not-allowed; }
   .btn-secondary { background: var(--border); color: var(--text); font-size: 13px; padding: 8px 11px; }
   .err-msg { color: #f38ba8; font-size: 13px; min-height: 18px; margin: 8px 0 4px; }
+  .auth-tabs {
+    display: flex; gap: 6px; margin-bottom: 16px; background: var(--input);
+    padding: 4px; border-radius: 9px; border: 1px solid var(--border);
+  }
+  .auth-tab {
+    flex: 1; border: 0; border-radius: 6px; padding: 8px; font-size: 13px; font-weight: 700;
+    cursor: pointer; background: transparent; color: var(--dim);
+  }
+  .auth-tab.active { background: var(--accent); color: #fff; }
 
   /* Main App Layout */
   #chat-screen { display: flex; flex-direction: column; height: 100dvh; }
@@ -172,10 +181,16 @@ HTML_PAGE = r"""<!doctype html>
   <div class="login-card">
     <h1 class="brand">PeerWire</h1>
     <p class="subtitle">Multi-User Real-Time TCP Chat (WebSocket &rarr; TCP Socket)</p>
-    <label for="username-input">Choose a Username (3–20 letters, digits, or _)</label>
-    <input id="username-input" class="text-input" type="text" maxlength="20" placeholder="e.g. Alice" autocomplete="off">
+    <div class="auth-tabs">
+      <button id="tab-register" class="auth-tab active" type="button">Create Account</button>
+      <button id="tab-login" class="auth-tab" type="button">Log In</button>
+    </div>
+    <label for="username-input">Username (3–20 letters, digits, or _)</label>
+    <input id="username-input" class="text-input" type="text" maxlength="20" placeholder="e.g. Alice" autocomplete="username" style="margin-bottom:12px;">
+    <label for="password-input">Password (minimum 4 characters)</label>
+    <input id="password-input" class="text-input" type="password" maxlength="128" placeholder="Enter password" autocomplete="current-password">
     <div id="login-error" class="err-msg"></div>
-    <button id="connect-btn" class="btn" style="width:100%">Connect to PeerWire</button>
+    <button id="connect-btn" class="btn" style="width:100%">Create Account &amp; Connect</button>
   </div>
 </section>
 
@@ -245,10 +260,14 @@ HTML_PAGE = r"""<!doctype html>
   let myUsername = "";
   let currentRoom = "#general";
   let pingTimer = null;
+  let authMode = "REGISTER";
 
   const loginScreen = document.getElementById("login-screen");
   const chatScreen = document.getElementById("chat-screen");
   const usernameInput = document.getElementById("username-input");
+  const passwordInput = document.getElementById("password-input");
+  const tabRegister = document.getElementById("tab-register");
+  const tabLogin = document.getElementById("tab-login");
   const loginError = document.getElementById("login-error");
   const connectBtn = document.getElementById("connect-btn");
   const messagesDiv = document.getElementById("messages");
@@ -303,10 +322,25 @@ HTML_PAGE = r"""<!doctype html>
     messagesDiv.scrollTop = messagesDiv.scrollHeight;
   }
 
+  function setAuthMode(mode) {
+    authMode = mode;
+    tabRegister.classList.toggle("active", mode === "REGISTER");
+    tabLogin.classList.toggle("active", mode === "LOGIN");
+    connectBtn.textContent = mode === "REGISTER" ? "Create Account & Connect" : "Log In & Connect";
+    loginError.textContent = "";
+  }
+  tabRegister.onclick = () => setAuthMode("REGISTER");
+  tabLogin.onclick = () => setAuthMode("LOGIN");
+
   function connect() {
     const name = usernameInput.value.trim();
+    const pwd = passwordInput.value;
     if (!name) {
       loginError.textContent = "Please enter a username.";
+      return;
+    }
+    if (!pwd || pwd.length < 4) {
+      loginError.textContent = "Password must be at least 4 characters.";
       return;
     }
     loginError.textContent = "";
@@ -317,7 +351,7 @@ HTML_PAGE = r"""<!doctype html>
     ws = new WebSocket(`${proto}//${location.host}/ws`);
 
     ws.onopen = () => {
-      ws.send(JSON.stringify({ type: "REGISTER", username: name }));
+      ws.send(JSON.stringify({ type: authMode, username: name, password: pwd }));
     };
 
     ws.onmessage = (ev) => {
@@ -337,9 +371,9 @@ HTML_PAGE = r"""<!doctype html>
           if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: "PING" }));
         }, 25000);
       } else if (msg.type === "REGISTER_FAIL") {
-        loginError.textContent = msg.reason || "Registration rejected.";
+        loginError.textContent = msg.reason || "Authentication failed.";
         connectBtn.disabled = false;
-        connectBtn.textContent = "Connect to PeerWire";
+        connectBtn.textContent = authMode === "REGISTER" ? "Create Account & Connect" : "Log In & Connect";
         ws.close();
       } else if (msg.type === "BROADCAST") {
         const cls = msg.sender === myUsername ? "self" : "";
@@ -351,6 +385,12 @@ HTML_PAGE = r"""<!doctype html>
         appendLine("sys", "", msg.content);
       } else if (msg.type === "ERROR") {
         appendLine("sys", "ERROR:", msg.message);
+      } else if (msg.type === "HISTORY") {
+        appendLine("sys", "", `--- Recent history in ${msg.room} ---`);
+        (msg.messages || []).forEach(m => {
+          const cls = m.sender === myUsername ? "self" : "";
+          appendLine(cls, m.sender + ":", m.content, m.timestamp);
+        });
       } else if (msg.type === "USER_LIST") {
         const ul = document.getElementById("peer-list");
         ul.innerHTML = "";
@@ -380,7 +420,7 @@ HTML_PAGE = r"""<!doctype html>
       if (pingTimer) { clearInterval(pingTimer); pingTimer = null; }
       if (!myUsername) {
         connectBtn.disabled = false;
-        connectBtn.textContent = "Connect to PeerWire";
+        connectBtn.textContent = authMode === "REGISTER" ? "Create Account & Connect" : "Log In & Connect";
         if (!loginError.textContent) loginError.textContent = "Connection closed.";
       } else {
         tcpBadge.textContent = "TCP: DISCONNECTED";
@@ -441,7 +481,8 @@ HTML_PAGE = r"""<!doctype html>
     el.onclick = () => switchRoom(el.dataset.room);
   });
   connectBtn.onclick = connect;
-  usernameInput.addEventListener("keydown", e => { if (e.key === "Enter") connect(); });
+  usernameInput.addEventListener("keydown", e => { if (e.key === "Enter") passwordInput.focus(); });
+  passwordInput.addEventListener("keydown", e => { if (e.key === "Enter") connect(); });
   document.getElementById("send-btn").onclick = sendText;
   msgInput.addEventListener("keydown", e => { if (e.key === "Enter") sendText(); });
   document.getElementById("disconnect-btn").onclick = quitChat;

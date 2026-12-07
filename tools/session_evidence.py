@@ -28,12 +28,15 @@ PORT, NEW_PORT = 5000, 5050
 
 
 class Client:
-    def __init__(self, name, port):
+    def __init__(self, name, port, login=False):
         self.name = name
         self.lines = []
+        cmd = [PY, "-u", os.path.join(ROOT, "src", "client.py"),
+               "--host", "127.0.0.1", "--port", str(port), "--user", name, "--password", "demo_pass"]
+        if login:
+            cmd.append("--login")
         self.p = subprocess.Popen(
-            [PY, "-u", os.path.join(ROOT, "src", "client.py"),
-             "--host", "127.0.0.1", "--port", str(port), "--user", name],
+            cmd,
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
             text=True, encoding="utf-8", bufsize=1)
         threading.Thread(target=self._read, daemon=True).start()
@@ -104,7 +107,7 @@ def main():
     a.say("Bob, can you still see me after Carol crashed?")
     b.say("Yes Alice, still connected")
     carol_first = c
-    c = Client("Carol", PORT); time.sleep(1.0)         # reconnect, same username
+    c = Client("Carol", PORT, login=True); time.sleep(1.0)         # reconnect, same username
     b.say("Welcome back Carol")
     c.say("Thanks Bob, I reconnected")
     c.say("/users")

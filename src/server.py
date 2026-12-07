@@ -21,6 +21,8 @@ Configuration (environment variables, see .env.example):
 A port given on the command line overrides PEERWIRE_PORT.
 """
 
+import hashlib
+import hmac
 import logging
 import logging.handlers
 import os
@@ -33,6 +35,7 @@ from typing import Dict, Optional, Tuple
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+from db import PeerWireDB  # noqa: E402
 from protocol import (  # noqa: E402
     FrameDecoder,
     FrameTooLarge,
@@ -41,9 +44,12 @@ from protocol import (  # noqa: E402
     parse_payload,
     send_message,
     MAX_MESSAGE_CHARS,
+    MIN_PASSWORD_CHARS,
+    MAX_PASSWORD_CHARS,
     USERNAME_RE,
     ROOM_RE,
     MSG_REGISTER,
+    MSG_LOGIN,
     MSG_REGISTER_ACK,
     MSG_REGISTER_FAIL,
     MSG_BROADCAST,
@@ -55,6 +61,7 @@ from protocol import (  # noqa: E402
     MSG_DISCONNECT,
     MSG_PING,
     MSG_PONG,
+    MSG_HISTORY,
 )
 
 SEND_TIMEOUT_SECONDS = 5      # a client that stops reading is dropped after this
@@ -124,8 +131,22 @@ class ClientSession:
         self.connected_at = datetime.now()
 
 
+def _hash_password(password: str, salt: Optional[bytes] = None) -> Tuple[str, str]:
+    """Return (salt_hex, pbkdf2_hash_hex) using PBKDF2-HMAC-SHA256."""
+    if salt is None:
+        salt = os.urandom(16)
+    digest = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, 100_000)
+    return salt.hex(), digest.hex()
+
+
+def _verify_password(password: str, salt_hex: str, expected_hash_hex: str) -> bool:
+    """Verify a password in constant time against its stored salted hash."""
+    _, computed = _hash_password(password, bytes.fromhex(salt_hex))
+    return hmac.compare_digest(computed, expected_hash_hex)
+
+
 class PeerWireServer:
-    def __init__(self, host: str = "0.0.0.0", port: int = 5000):
+    def __init__(self, host: str = "0.0.0.0", port: int = 5000, db_file: Optional[str] = None):
         configure_logging()
         self.host = host
         self.port = port
@@ -134,6 +155,11 @@ class PeerWireServer:
         self.ready = threading.Event()
         self.clients: Dict[str, ClientSession] = {}  # username -> session
         self.lock = threading.RLock()
+        db_path = db_file or os.environ.get(
+            "DB_FILE",
+            os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "data", "peerwire.db"),
+        )
+        self.db = PeerWireDB(db_path)
 
     # ------------------------------------------------------------------ start
     def start(self):
@@ -221,7 +247,7 @@ class PeerWireServer:
                 pass
 
     def _handle_unregistered(self, sock, addr, msg) -> Optional[str]:
-        """Before registration only REGISTER, PING and DISCONNECT are accepted."""
+        """Before authentication only REGISTER, LOGIN, PING and DISCONNECT are accepted."""
         mtype = msg["type"]
         if mtype == MSG_PING:
             send_message(sock, {"type": MSG_PONG})
@@ -229,22 +255,56 @@ class PeerWireServer:
         if mtype == MSG_DISCONNECT:
             sock.shutdown(socket.SHUT_RDWR)
             return None
-        if mtype != MSG_REGISTER:
-            send_message(sock, {"type": MSG_ERROR, "message": "register first"})
+        if mtype not in (MSG_REGISTER, MSG_LOGIN):
+            send_message(sock, {"type": MSG_ERROR, "message": "register or log in first"})
             return None
 
-        name = msg.get("username")
-        if not isinstance(name, str) or not USERNAME_RE.match(name.strip()):
+        raw_name = msg.get("username")
+        raw_pass = msg.get("password")
+        if not isinstance(raw_name, str) or not USERNAME_RE.match(raw_name.strip()):
             send_message(sock, {"type": MSG_REGISTER_FAIL,
                                 "reason": "Invalid username: 3-20 letters, digits or underscore"})
-            logger.info(f"[REGISTER FAIL] {addr[0]}:{addr[1]} invalid username {str(name)[:30]!r}")
+            logger.info(f"[AUTH FAIL] {addr[0]}:{addr[1]} invalid username {str(raw_name)[:30]!r}")
             return None
-        name = name.strip()
+        if not isinstance(raw_pass, str) or not (MIN_PASSWORD_CHARS <= len(raw_pass) <= MAX_PASSWORD_CHARS):
+            send_message(sock, {"type": MSG_REGISTER_FAIL,
+                                "reason": f"Invalid password: {MIN_PASSWORD_CHARS}-{MAX_PASSWORD_CHARS} characters required"})
+            logger.info(f"[AUTH FAIL] {addr[0]}:{addr[1]} invalid password length for {raw_name.strip()!r}")
+            return None
+
+        name = raw_name.strip()
+        key = name.lower()
+
         with self.lock:
-            if name.lower() in (u.lower() for u in self.clients):
-                send_message(sock, {"type": MSG_REGISTER_FAIL, "reason": "Username already taken"})
-                logger.info(f"[REGISTER FAIL] {addr[0]}:{addr[1]} username {name!r} taken")
-                return None
+            if mtype == MSG_REGISTER:
+                if any(u.lower() == key for u in self.clients):
+                    send_message(sock, {"type": MSG_REGISTER_FAIL, "reason": "Username already taken"})
+                    return None
+                salt_hex, hash_hex = _hash_password(raw_pass)
+                if not self.db.create_user(name, salt_hex, hash_hex):
+                    send_message(sock, {"type": MSG_REGISTER_FAIL,
+                                        "reason": "Account already exists; please log in."})
+                    logger.info(f"[REGISTER FAIL] {addr[0]}:{addr[1]} account {name!r} already exists")
+                    return None
+            else:  # MSG_LOGIN
+                acct = self.db.get_user(name)
+                if not acct:
+                    send_message(sock, {"type": MSG_REGISTER_FAIL,
+                                        "reason": "Account not found; please create an account first."})
+                    logger.info(f"[LOGIN FAIL] {addr[0]}:{addr[1]} unknown account {name!r}")
+                    return None
+                if not _verify_password(raw_pass, acct["salt_hex"], acct["hash_hex"]):
+                    send_message(sock, {"type": MSG_REGISTER_FAIL,
+                                        "reason": "Invalid username or password."})
+                    logger.info(f"[LOGIN FAIL] {addr[0]}:{addr[1]} bad password for {name!r}")
+                    return None
+                name = acct["username"]
+                if any(u.lower() == key for u in self.clients):
+                    send_message(sock, {"type": MSG_REGISTER_FAIL,
+                                        "reason": "User is already signed in."})
+                    logger.info(f"[LOGIN FAIL] {addr[0]}:{addr[1]} {name!r} already online")
+                    return None
+
             self.clients[name] = ClientSession(sock, addr, name)
 
         send_message(sock, {
@@ -254,7 +314,9 @@ class PeerWireServer:
             "info": f"Connected to PeerWire server port {self.port}",
             "client_addr": f"{addr[0]}:{addr[1]}",
         })
-        logger.info(f"[REGISTERED] '{name}' on {addr[0]}:{addr[1]}")
+        action = "REGISTERED" if mtype == MSG_REGISTER else "LOGGED IN"
+        logger.info(f"[{action}] '{name}' on {addr[0]}:{addr[1]}")
+        self._send_room_history(sock, "#general")
         self._broadcast_system(f"-> {name} joined #general", room="#general")
         self._push_user_list()
         return name
@@ -328,9 +390,16 @@ class PeerWireServer:
             # Peer already closed or reset; its recv() loop handles teardown cleanly.
             logger.warning(f"[SEND FAILED] '{session.username}' not accepting data; dropping")
 
+    def _send_room_history(self, sock: socket.socket, room: str) -> None:
+        recent = self.db.get_recent_messages(room, limit=25)
+        if recent:
+            send_message(sock, {"type": MSG_HISTORY, "room": room, "messages": recent})
+
     def _broadcast_chat(self, sender: str, room: str, content: str):
+        ts = datetime.now().strftime("%H:%M:%S")
+        self.db.save_message(room, sender, content, ts)
         payload = {"type": MSG_BROADCAST, "sender": sender, "room": room,
-                   "content": content, "timestamp": datetime.now().strftime("%H:%M:%S")}
+                   "content": content, "timestamp": ts}
         with self.lock:
             targets = [s for s in self.clients.values() if s.room == room]
         for s in targets:
@@ -361,6 +430,7 @@ class PeerWireServer:
                 return
             old_room, s.room = s.room, new_room
         self._broadcast_system(f"<- {username} left {old_room}", room=old_room)
+        self._send_room_history(s.sock, new_room)
         self._broadcast_system(f"-> {username} joined {new_room}", room=new_room)
         self._push_user_list()
 
@@ -419,6 +489,7 @@ class PeerWireServer:
             except OSError:
                 pass
             self.server_sock = None
+        self.db.close()
         logger.info("PeerWire server stopped.")
 
 

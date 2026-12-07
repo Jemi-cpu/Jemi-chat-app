@@ -30,6 +30,7 @@ from protocol import (
     recv_message,
     send_message,
     MSG_REGISTER,
+    MSG_LOGIN,
     MSG_REGISTER_ACK,
     MSG_REGISTER_FAIL,
     MSG_BROADCAST,
@@ -37,12 +38,15 @@ from protocol import (
     MSG_ROOM_JOIN,
     MSG_USER_LIST,
     MSG_DISCONNECT,
+    MSG_HISTORY,
 )
 from protocol import HEADER_STRUCT, encode_frame, abort_connection, MSG_ERROR, MSG_PING, MSG_PONG
 
 LOG_DIR = tempfile.mkdtemp(prefix="peerwire_test_")
 LOG_PATH = os.path.join(LOG_DIR, "server.log")
+DB_PATH = os.path.join(LOG_DIR, "peerwire_test.db")
 os.environ["LOG_FILE"] = LOG_PATH
+os.environ["DB_FILE"] = DB_PATH
 
 from server import PeerWireServer  # noqa: E402
 
@@ -68,7 +72,7 @@ class TestPeerWireChat(unittest.TestCase):
     def setUpClass(cls):
         """Starts server in background thread on test port 5099."""
         cls.test_port = 5099
-        cls.server = PeerWireServer(host="127.0.0.1", port=cls.test_port)
+        cls.server = PeerWireServer(host="127.0.0.1", port=cls.test_port, db_file=DB_PATH)
         cls.server_thread = threading.Thread(target=cls.server.start, daemon=True)
         cls.server_thread.start()
         cls.server.ready.wait(3)
@@ -79,13 +83,14 @@ class TestPeerWireChat(unittest.TestCase):
         cls.server.shutdown()
         time.sleep(0.2)
 
-    def _create_client(self, username: str) -> socket.socket:
-        """Helper to create connected socket and register username."""
+    def _create_client(self, username: str, password: str = "pass1234", login: bool = False) -> socket.socket:
+        """Helper to create connected socket and register or log in username + password."""
         s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         s.connect(("127.0.0.1", self.test_port))
-        send_message(s, {"type": MSG_REGISTER, "username": username})
+        msg_type = MSG_LOGIN if login else MSG_REGISTER
+        send_message(s, {"type": msg_type, "username": username, "password": password})
         ack = recv_until(s, MSG_REGISTER_ACK, timeout=2.0)
-        self.assertIsNotNone(ack, f"Registration failed for {username}")
+        self.assertIsNotNone(ack, f"Authentication failed for {username}")
         return s
 
     def _close_client(self, sock: socket.socket):
@@ -98,16 +103,16 @@ class TestPeerWireChat(unittest.TestCase):
 
     def test_01_registration_and_duplicate_rejection(self):
         """Verify username registration and duplicate rejection."""
-        s1 = self._create_client("UserOne")
+        s1 = self._create_client("UserOne", "secret123")
         
         # Second socket attempts to claim identical username
         s2 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         s2.connect(("127.0.0.1", self.test_port))
-        send_message(s2, {"type": MSG_REGISTER, "username": "UserOne"})
+        send_message(s2, {"type": MSG_REGISTER, "username": "UserOne", "password": "otherpass"})
         fail_msg = recv_until(s2, MSG_REGISTER_FAIL, timeout=2.0)
         
         self.assertIsNotNone(fail_msg)
-        self.assertIn("already taken", fail_msg.get("reason", ""))
+        self.assertIn("already", fail_msg.get("reason", "").lower())
         
         self._close_client(s1)
         self._close_client(s2)
@@ -227,7 +232,7 @@ class TestPeerWireChat(unittest.TestCase):
     def test_06_username_validation(self):
         for name in ["ab", "has space", "x" * 21, "semi;colon", 123, None]:
             s = self._raw_client()
-            send_message(s, {"type": MSG_REGISTER, "username": name})
+            send_message(s, {"type": MSG_REGISTER, "username": name, "password": "pass1234"})
             self.assertIsNotNone(recv_until(s, MSG_REGISTER_FAIL, timeout=2.0), f"{name!r} accepted")
             s.close()
         s = self._raw_client()
@@ -239,7 +244,7 @@ class TestPeerWireChat(unittest.TestCase):
         s = self._raw_client()
         s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         # combined: three frames in one write
-        s.sendall(encode_frame({"type": MSG_REGISTER, "username": "Framer"})
+        s.sendall(encode_frame({"type": MSG_REGISTER, "username": "Framer", "password": "pass1234"})
                   + encode_frame({"type": MSG_PING, "id": 1})
                   + encode_frame({"type": MSG_USER_LIST}))
         self.assertIsNotNone(recv_until(s, MSG_REGISTER_ACK))
@@ -266,7 +271,7 @@ class TestPeerWireChat(unittest.TestCase):
         got = recv_until(b, MSG_BROADCAST, timeout=2.0)
         self.assertIsNotNone(got)
         self.assertEqual(got["sender"], "ClientA")
-        c2 = self._create_client("ClientC")      # name was released by cleanup
+        c2 = self._create_client("ClientC", login=True)      # name was released by cleanup
         send_message(b, {"type": MSG_BROADCAST, "content": "welcome back C"})
         got = recv_until(c2, MSG_BROADCAST, timeout=2.0)
         self.assertIsNotNone(got)
@@ -307,6 +312,77 @@ class TestPeerWireChat(unittest.TestCase):
         self.assertIn("[REGISTERED] 'Logged'", log)
         self.assertIn("RST received", log)
         self.assertIn("[MALFORMED]", log)
+
+    def test_11_password_authentication_and_rejection(self):
+        """Verify password validation, wrong-password rejection, and valid login."""
+        # Short / missing password rejected
+        s_bad = self._raw_client()
+        send_message(s_bad, {"type": MSG_REGISTER, "username": "AuthUser", "password": "12"})
+        fail = recv_until(s_bad, MSG_REGISTER_FAIL, timeout=2.0)
+        self.assertIsNotNone(fail)
+        self.assertIn("password", fail.get("reason", "").lower())
+        s_bad.close()
+
+        # Unknown account login rejected
+        s_unknown = self._raw_client()
+        send_message(s_unknown, {"type": MSG_LOGIN, "username": "NoSuchUser", "password": "pass1234"})
+        fail = recv_until(s_unknown, MSG_REGISTER_FAIL, timeout=2.0)
+        self.assertIsNotNone(fail)
+        self.assertIn("not found", fail.get("reason", "").lower())
+        s_unknown.close()
+
+        # Create account then log out
+        s1 = self._create_client("AuthUser", "my_secret_pw")
+        self._close_client(s1)
+        time.sleep(0.2)
+
+        # Wrong password rejected
+        s_wrong = self._raw_client()
+        send_message(s_wrong, {"type": MSG_LOGIN, "username": "AuthUser", "password": "wrong_password"})
+        fail = recv_until(s_wrong, MSG_REGISTER_FAIL, timeout=2.0)
+        self.assertIsNotNone(fail)
+        self.assertIn("invalid", fail.get("reason", "").lower())
+        s_wrong.close()
+
+        # Correct password succeeds
+        s2 = self._create_client("AuthUser", "my_secret_pw", login=True)
+        self.assertTrue(self._ping_ok(s2))
+        self._close_client(s2)
+
+    def test_12_sqlite_database_persistence(self):
+        """Verify SQLite stores user accounts and room message history via SQL."""
+        import sqlite3
+        s1 = self._create_client("SqlUser", "sqlpass123")
+        send_message(s1, {"type": MSG_ROOM_JOIN, "room": "#study-group"})
+        time.sleep(0.15)
+        send_message(s1, {"type": MSG_BROADCAST, "content": "SQLite history check!"})
+        echo = recv_until(s1, MSG_BROADCAST, timeout=2.0)
+        self.assertIsNotNone(echo)
+        self._close_client(s1)
+        time.sleep(0.2)
+
+        # Verify directly via SQL SELECT on the SQLite file
+        with sqlite3.connect(DB_PATH) as conn:
+            user_row = conn.execute("SELECT username FROM users WHERE username_key = ?", ("sqluser",)).fetchone()
+            msg_row = conn.execute(
+                "SELECT sender, content FROM messages WHERE room = ? AND content = ?",
+                ("#study-group", "SQLite history check!"),
+            ).fetchone()
+        self.assertEqual(user_row, ("SqlUser",))
+        self.assertEqual(msg_row, ("SqlUser", "SQLite history check!"))
+
+        # Second user joining #study-group receives HISTORY from SQLite
+        s2 = self._create_client("SqlReader", "sqlpass123")
+        send_message(s2, {"type": MSG_ROOM_JOIN, "room": "#study-group"})
+        hist = None
+        for _ in range(10):
+            m = recv_until(s2, MSG_HISTORY, timeout=2.0)
+            if m and m.get("room") == "#study-group":
+                hist = m
+                break
+        self.assertIsNotNone(hist)
+        self.assertTrue(any(m["content"] == "SQLite history check!" for m in hist.get("messages", [])))
+        self._close_client(s2)
 
     def server_logger_handlers(self):
         import logging

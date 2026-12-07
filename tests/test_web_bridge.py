@@ -17,6 +17,7 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..",
 
 LOG_DIR = tempfile.mkdtemp(prefix="peerwire_web_test_")
 os.environ.setdefault("LOG_FILE", os.path.join(LOG_DIR, "server.log"))
+DB_PATH = os.path.join(LOG_DIR, "peerwire_test.db")
 
 from protocol import MSG_BROADCAST, MSG_DIRECT, MSG_DISCONNECT, MSG_REGISTER, recv_message, send_message  # noqa: E402
 from server import PeerWireServer  # noqa: E402
@@ -61,7 +62,7 @@ class TestWebToTCPBridge(unittest.TestCase):
     def setUpClass(cls):
         cls.tcp_port = 5199
         cls.web_port = 8199
-        cls.server = PeerWireServer(host="127.0.0.1", port=cls.tcp_port)
+        cls.server = PeerWireServer(host="127.0.0.1", port=cls.tcp_port, db_file=DB_PATH)
         threading.Thread(target=cls.server.start, daemon=True).start()
         cls.server.ready.wait(3)
 
@@ -108,7 +109,7 @@ class TestWebToTCPBridge(unittest.TestCase):
     def test_02_websocket_user_chats_with_raw_tcp_user(self):
         # 1. Connect raw TCP client
         tcp_sock = socket.create_connection(("127.0.0.1", self.tcp_port), timeout=3)
-        send_message(tcp_sock, {"type": MSG_REGISTER, "username": "DesktopUser"})
+        send_message(tcp_sock, {"type": MSG_REGISTER, "username": "DesktopUser", "password": "pass1234"})
         ack = recv_message(tcp_sock)
         self.assertEqual(ack["type"], "REGISTER_ACK")
 
@@ -130,7 +131,7 @@ class TestWebToTCPBridge(unittest.TestCase):
         self.assertIn(b"101 Switching Protocols", handshake_resp)
 
         # Register phone user over WebSocket -> bridged to TCP
-        ws_send_masked(ws_sock, json.dumps({"type": MSG_REGISTER, "username": "PhoneUser"}))
+        ws_send_masked(ws_sock, json.dumps({"type": MSG_REGISTER, "username": "PhoneUser", "password": "pass1234"}))
         ws_ack = json.loads(ws_recv_text(ws_sock))
         self.assertEqual(ws_ack["type"], "REGISTER_ACK")
 

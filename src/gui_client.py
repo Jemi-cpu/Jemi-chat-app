@@ -29,6 +29,7 @@ from protocol import (
     recv_message,
     send_message,
     MSG_REGISTER,
+    MSG_LOGIN,
     MSG_REGISTER_ACK,
     MSG_REGISTER_FAIL,
     MSG_BROADCAST,
@@ -119,12 +120,32 @@ class PeerWireGUI:
         self.entry_port.insert(0, "5000")
         self.entry_port.pack(pady=(2, 12))
 
+        # Auth Mode (Create Account / Log In)
+        self.auth_mode = tk.StringVar(value=MSG_REGISTER)
+        mode_row = tk.Frame(card, bg=self.card_bg)
+        mode_row.pack(fill="x", pady=(0, 12))
+        tk.Radiobutton(
+            mode_row, text="Create Account", variable=self.auth_mode, value=MSG_REGISTER,
+            font=("Segoe UI", 9, "bold"), fg=self.text_light, bg=self.card_bg,
+            selectcolor="#11111B", activebackground=self.card_bg, activeforeground="white",
+        ).pack(side="left", padx=(0, 14))
+        tk.Radiobutton(
+            mode_row, text="Log In", variable=self.auth_mode, value=MSG_LOGIN,
+            font=("Segoe UI", 9, "bold"), fg=self.text_light, bg=self.card_bg,
+            selectcolor="#11111B", activebackground=self.card_bg, activeforeground="white",
+        ).pack(side="left")
+
         # Username
         tk.Label(card, text="Username / Nickname:", font=("Segoe UI", 9, "bold"), fg=self.text_light, bg=self.card_bg).pack(anchor="w")
         self.entry_user = tk.Entry(card, font=("Segoe UI", 11), width=28, bg="#11111B", fg="white", insertbackground="white")
         self.entry_user.insert(0, "User" + str(int(datetime.now().timestamp()) % 1000))
-        self.entry_user.pack(pady=(2, 20))
+        self.entry_user.pack(pady=(2, 12))
         self.entry_user.focus()
+
+        # Password
+        tk.Label(card, text="Password (min 4 chars):", font=("Segoe UI", 9, "bold"), fg=self.text_light, bg=self.card_bg).pack(anchor="w")
+        self.entry_password = tk.Entry(card, font=("Segoe UI", 11), width=28, bg="#11111B", fg="white", insertbackground="white", show="*")
+        self.entry_password.pack(pady=(2, 20))
 
         # Connect Button
         self.btn_connect = tk.Button(
@@ -148,9 +169,13 @@ class PeerWireGUI:
         host = self.entry_host.get().strip()
         port_str = self.entry_port.get().strip()
         username = self.entry_user.get().strip()
+        password = self.entry_password.get()
 
-        if not host or not port_str or not username:
-            messagebox.showerror("Error", "Please fill in all connection fields.")
+        if not host or not port_str or not username or not password:
+            messagebox.showerror("Error", "Please fill in all connection and login fields.")
+            return
+        if len(password) < 4:
+            messagebox.showerror("Error", "Password must be at least 4 characters.")
             return
 
         try:
@@ -172,8 +197,8 @@ class PeerWireGUI:
             self.server_host = host
             self.server_port = port
 
-            # 3. Send REGISTER handshake message
-            send_message(sock, {"type": MSG_REGISTER, "username": username})
+            # 3. Send REGISTER / LOGIN handshake message
+            send_message(sock, {"type": self.auth_mode.get(), "username": username, "password": password})
             resp = recv_message(sock)
 
             if not resp or resp.get("type") != MSG_REGISTER_ACK:
@@ -689,6 +714,14 @@ class PeerWireGUI:
 
         elif msg_type == MSG_ERROR:
             self._append_message("ERROR:", f" {msg.get('message', '')}", "system")
+
+        elif msg_type == "HISTORY":
+            room = msg.get("room", self.current_room)
+            self._append_message("SYSTEM:", f" --- Recent history in {room} ---", "system")
+            for m in msg.get("messages", []):
+                sender = m.get("sender")
+                tag = "self" if sender == self.username else "peer"
+                self._append_message(f"[{m.get('timestamp', '')}] {sender}:", f" {m.get('content', '')}", tag)
 
         elif msg_type == MSG_USER_LIST:
             users = msg.get("users", [])

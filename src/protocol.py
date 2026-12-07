@@ -31,11 +31,14 @@ HEADER_SIZE = HEADER_STRUCT.size  # 4 bytes
 
 MAX_FRAME_BYTES = 64 * 1024          # largest accepted JSON payload (64 KiB)
 MAX_MESSAGE_CHARS = 2000             # largest chat message text
+MIN_PASSWORD_CHARS = 4               # minimum account password length
+MAX_PASSWORD_CHARS = 128             # maximum account password length
 USERNAME_RE = re.compile(r"^[A-Za-z0-9_]{3,20}$")
 ROOM_RE = re.compile(r"^#[a-z0-9_-]{1,24}$")
 
 # Message types
 MSG_REGISTER = "REGISTER"
+MSG_LOGIN = "LOGIN"
 MSG_REGISTER_ACK = "REGISTER_ACK"
 MSG_REGISTER_FAIL = "REGISTER_FAIL"
 MSG_BROADCAST = "BROADCAST"
@@ -48,6 +51,7 @@ MSG_ERROR = "ERROR"
 MSG_DISCONNECT = "DISCONNECT"
 MSG_PING = "PING"
 MSG_PONG = "PONG"
+MSG_HISTORY = "HISTORY"
 
 
 class FrameTooLarge(Exception):
