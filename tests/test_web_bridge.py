@@ -19,7 +19,17 @@ LOG_DIR = tempfile.mkdtemp(prefix="peerwire_web_test_")
 os.environ.setdefault("LOG_FILE", os.path.join(LOG_DIR, "server.log"))
 DB_PATH = os.path.join(LOG_DIR, "peerwire_test.db")
 
-from protocol import MSG_BROADCAST, MSG_DIRECT, MSG_DISCONNECT, MSG_REGISTER, recv_message, send_message  # noqa: E402
+from protocol import (
+    MSG_DIRECT,
+    MSG_DISCONNECT,
+    MSG_DM_HISTORY,
+    MSG_FRIEND_LIST,
+    MSG_FRIEND_REQUEST,
+    MSG_FRIEND_RESPOND,
+    MSG_REGISTER,
+    recv_message,
+    send_message,
+)  # noqa: E402
 from server import PeerWireServer  # noqa: E402
 from web_bridge import WebToTCPBridge  # noqa: E402
 
@@ -101,6 +111,12 @@ class TestWebToTCPBridge(unittest.TestCase):
             html = resp.read().decode("utf-8")
             self.assertIn("PeerWire", html)
             self.assertIn("new WebSocket", html)
+            self.assertIn("resetToLogin", html)
+            self.assertIn("DM_HISTORY", html)
+            # Groupchat UI should be completely removed
+            self.assertNotIn("CHANNELS", html)
+            self.assertNotIn("#study-group", html)
+            self.assertNotIn("room-list", html)
 
         with urllib.request.urlopen(f"http://127.0.0.1:{self.web_port}/health", timeout=3) as resp:
             self.assertEqual(resp.status, 200)
@@ -135,19 +151,26 @@ class TestWebToTCPBridge(unittest.TestCase):
         ws_ack = json.loads(ws_recv_text(ws_sock))
         self.assertEqual(ws_ack["type"], "REGISTER_ACK")
 
-        # Phone sends broadcast -> Desktop TCP user receives it
-        ws_send_masked(ws_sock, json.dumps({"type": MSG_BROADCAST, "content": "Hello from Phone!"}))
-        got_broadcast = None
+        # Phone sends friend request -> Desktop accepts -> 1-to-1 DM & history work
+        ws_send_masked(ws_sock, json.dumps({"type": MSG_FRIEND_REQUEST, "target": "DesktopUser"}))
+        got_req_list = None
         for _ in range(6):
             m = recv_message(tcp_sock)
-            if m and m.get("type") == MSG_BROADCAST:
-                got_broadcast = m
+            if m and m.get("type") == MSG_FRIEND_LIST and "PhoneUser" in m.get("incoming", []):
+                got_req_list = m
                 break
-        self.assertIsNotNone(got_broadcast)
-        self.assertEqual(got_broadcast["sender"], "PhoneUser")
-        self.assertEqual(got_broadcast["content"], "Hello from Phone!")
+        self.assertIsNotNone(got_req_list)
 
-        # Desktop TCP user sends private DM -> Phone receives it
+        send_message(tcp_sock, {"type": MSG_FRIEND_RESPOND, "requester": "PhoneUser", "accept": True})
+        got_friend_list = None
+        for _ in range(6):
+            m = json.loads(ws_recv_text(ws_sock))
+            if m.get("type") == MSG_FRIEND_LIST and any(f["username"] == "DesktopUser" for f in m.get("friends", [])):
+                got_friend_list = m
+                break
+        self.assertIsNotNone(got_friend_list)
+
+        # Desktop TCP user sends private 1-to-1 DM -> Phone receives it
         send_message(tcp_sock, {"type": MSG_DIRECT, "target": "PhoneUser", "content": "DM from Desktop!"})
         got_dm = None
         for _ in range(6):
@@ -159,6 +182,19 @@ class TestWebToTCPBridge(unittest.TestCase):
         self.assertEqual(got_dm["sender"], "DesktopUser")
         self.assertEqual(got_dm["content"], "DM from Desktop!")
 
+        # Phone requests DM_HISTORY with DesktopUser and retrieves persisted message
+        ws_send_masked(ws_sock, json.dumps({"type": MSG_DM_HISTORY, "peer": "DesktopUser"}))
+        got_hist = None
+        for _ in range(6):
+            m = json.loads(ws_recv_text(ws_sock))
+            if m.get("type") == MSG_DM_HISTORY:
+                got_hist = m
+                break
+        self.assertIsNotNone(got_hist)
+        self.assertEqual(got_hist["peer"], "DesktopUser")
+        self.assertTrue(any(m["content"] == "DM from Desktop!" for m in got_hist.get("messages", [])))
+
+        ws_send_masked(ws_sock, json.dumps({"type": MSG_DISCONNECT}))
         send_message(tcp_sock, {"type": MSG_DISCONNECT})
         tcp_sock.close()
         ws_sock.close()

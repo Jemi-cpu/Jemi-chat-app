@@ -39,8 +39,21 @@ from protocol import (
     MSG_USER_LIST,
     MSG_DISCONNECT,
     MSG_HISTORY,
+    MSG_DM_HISTORY,
 )
-from protocol import HEADER_STRUCT, encode_frame, abort_connection, MSG_ERROR, MSG_PING, MSG_PONG
+from protocol import (
+    HEADER_STRUCT,
+    encode_frame,
+    abort_connection,
+    MSG_ERROR,
+    MSG_PING,
+    MSG_PONG,
+    MSG_USER_SEARCH,
+    MSG_USER_SEARCH_RESULT,
+    MSG_FRIEND_REQUEST,
+    MSG_FRIEND_RESPOND,
+    MSG_FRIEND_LIST,
+)
 
 LOG_DIR = tempfile.mkdtemp(prefix="peerwire_test_")
 LOG_PATH = os.path.join(LOG_DIR, "server.log")
@@ -383,6 +396,73 @@ class TestPeerWireChat(unittest.TestCase):
         self.assertIsNotNone(hist)
         self.assertTrue(any(m["content"] == "SQLite history check!" for m in hist.get("messages", [])))
         self._close_client(s2)
+
+    def test_13_friend_search_request_accept_and_decline(self):
+        """Verify username search, friend request sending, declining, and accepting."""
+        alice = self._create_client("ReqAlice", "pass1234")
+        bob = self._create_client("ReqBob", "pass1234")
+
+        # Drain initial FRIEND_LIST pushed on login
+        recv_until(alice, MSG_FRIEND_LIST, timeout=1.0)
+        recv_until(bob, MSG_FRIEND_LIST, timeout=1.0)
+
+        # 1. Alice searches for "ReqB"
+        send_message(alice, {"type": MSG_USER_SEARCH, "query": "ReqB"})
+        res = recv_until(alice, MSG_USER_SEARCH_RESULT, timeout=2.0)
+        self.assertIsNotNone(res)
+        self.assertTrue(any(r["username"] == "ReqBob" and r["status"] == "none" for r in res["results"]))
+
+        # 2. Alice sends a friend request to Bob
+        send_message(alice, {"type": MSG_FRIEND_REQUEST, "target": "ReqBob"})
+        alice_fl = recv_until(alice, MSG_FRIEND_LIST, timeout=2.0)
+        bob_fl = recv_until(bob, MSG_FRIEND_LIST, timeout=2.0)
+        self.assertIn("ReqBob", alice_fl.get("outgoing", []))
+        self.assertIn("ReqAlice", bob_fl.get("incoming", []))
+
+        # 3. Bob declines, then Alice sends again and Bob accepts
+        send_message(bob, {"type": MSG_FRIEND_RESPOND, "requester": "ReqAlice", "accept": False})
+        bob_fl2 = recv_until(bob, MSG_FRIEND_LIST, timeout=2.0)
+        alice_fl2 = recv_until(alice, MSG_FRIEND_LIST, timeout=2.0)
+        self.assertEqual(bob_fl2.get("incoming", []), [])
+        self.assertEqual(alice_fl2.get("friends", []), [])
+
+        send_message(alice, {"type": MSG_FRIEND_REQUEST, "target": "ReqBob"})
+        recv_until(bob, MSG_FRIEND_LIST, timeout=2.0)
+        recv_until(alice, MSG_FRIEND_LIST, timeout=2.0)
+
+        send_message(bob, {"type": MSG_FRIEND_RESPOND, "requester": "ReqAlice", "accept": True})
+        bob_fl3 = recv_until(bob, MSG_FRIEND_LIST, timeout=2.0)
+        alice_fl3 = recv_until(alice, MSG_FRIEND_LIST, timeout=2.0)
+        self.assertTrue(any(f["username"] == "ReqAlice" and f["online"] for f in bob_fl3.get("friends", [])))
+        self.assertTrue(any(f["username"] == "ReqBob" and f["online"] for f in alice_fl3.get("friends", [])))
+
+        self._close_client(alice)
+        self._close_client(bob)
+
+    def test_14_direct_message_history_persistence(self):
+        """Verify 1-to-1 direct messages persist in SQLite and load via DM_HISTORY."""
+        alice = self._create_client("DmAlice", "pass1234")
+        bob = self._create_client("DmBob", "pass1234")
+
+        send_message(alice, {"type": MSG_DIRECT, "target": "DmBob", "content": "Hey Bob, 1-to-1!"})
+        dm_echo = recv_until(alice, MSG_DIRECT, timeout=2.0)
+        dm_bob = recv_until(bob, MSG_DIRECT, timeout=2.0)
+        self.assertIsNotNone(dm_echo)
+        self.assertIsNotNone(dm_bob)
+        self.assertEqual(dm_bob.get("content"), "Hey Bob, 1-to-1!")
+
+        # Reconnect Bob later and request 1-to-1 DM history with DmAlice
+        self._close_client(bob)
+        time.sleep(0.1)
+        bob2 = self._create_client("DmBob", "pass1234", login=True)
+        send_message(bob2, {"type": MSG_DM_HISTORY, "peer": "DmAlice"})
+        hist = recv_until(bob2, MSG_DM_HISTORY, timeout=2.0)
+        self.assertIsNotNone(hist)
+        self.assertEqual(hist.get("peer"), "DmAlice")
+        self.assertTrue(any(m.get("content") == "Hey Bob, 1-to-1!" for m in hist.get("messages", [])))
+
+        self._close_client(alice)
+        self._close_client(bob2)
 
     def server_logger_handlers(self):
         import logging

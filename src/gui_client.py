@@ -8,7 +8,7 @@ UI/UX Features:
 - Platform Name: PeerWire
 - Default Accent: Safe Crisp Blue (#2563EB)
 - Interactive RGB Pullable Sliders: Red, Green, Blue sliders (0-255) with live preview
-- Left Navigation: Channels (#general, #study-group, #announcements) & Active Users
+- Left Navigation: Find Friends, Friend Requests & Accepted Friends (1-to-1 private chat)
 - Transport-Layer Monitor: Live display of Server IP, Server Port, and Local Ephemeral Port
 - Threaded TCP Socket: Background thread reads from socket, thread-safe UI updates
 """
@@ -20,7 +20,7 @@ import threading
 import tkinter as tk
 from tkinter import ttk, messagebox, scrolledtext
 from datetime import datetime
-from typing import Optional
+from typing import Dict, List, Optional, Set
 
 # Ensure src/ is in python path
 sys.path.insert(0, os.path.dirname(__file__))
@@ -32,28 +32,35 @@ from protocol import (
     MSG_LOGIN,
     MSG_REGISTER_ACK,
     MSG_REGISTER_FAIL,
-    MSG_BROADCAST,
     MSG_DIRECT,
-    MSG_ROOM_JOIN,
-    MSG_USER_LIST,
     MSG_SYSTEM,
     MSG_DISCONNECT,
     MSG_ERROR,
+    MSG_USER_SEARCH,
+    MSG_USER_SEARCH_RESULT,
+    MSG_FRIEND_REQUEST,
+    MSG_FRIEND_RESPOND,
+    MSG_FRIEND_LIST,
+    MSG_DM_HISTORY,
 )
 
 
 class PeerWireGUI:
     def __init__(self, root: tk.Tk):
         self.root = root
-        self.root.title("PeerWire — Real-Time TCP Chat")
+        self.root.title("PeerWire — Private 1-to-1 Friend Chat")
         self.root.geometry("980x680")
         self.root.minsize(800, 550)
 
         # Network State
         self.sock: Optional[socket.socket] = None
         self.username = ""
-        self.current_room = "#general"
+        self.active_friend: Optional[str] = None
+        self.conversations: Dict[str, List[dict]] = {}
+        self.loaded_history: Set[str] = set()
+        self.friends_online: Dict[str, bool] = {}
         self.connected = False
+        self.manual_quit = False
         self.local_port = None
         self.server_host = "127.0.0.1"
         self.server_port = 5000
@@ -211,6 +218,11 @@ class PeerWireGUI:
 
             self.username = username
             self.connected = True
+            self.manual_quit = False
+            self.active_friend = None
+            self.conversations = {}
+            self.loaded_history = set()
+            self.friends_online = {}
 
             # Destroy login frame and transition to main chat UI
             self.login_frame.destroy()
@@ -266,7 +278,21 @@ class PeerWireGUI:
         )
         user_tag.pack(side="left")
 
-        # Right: Transport layer status badge
+        # Right: Quit, Transport layer status badge & RGB Theme button
+        btn_quit = tk.Button(
+            header,
+            text="Quit",
+            font=("Segoe UI", 9, "bold"),
+            bg="#DC2626",
+            fg="white",
+            relief="flat",
+            padx=10,
+            pady=2,
+            cursor="hand2",
+            command=self._quit_to_login,
+        )
+        btn_quit.pack(side="right", padx=(8, 0))
+
         self.status_badge = tk.Label(
             header,
             text=f"TCP: ESTABLISHED | Server {self.server_host}:{self.server_port} | Local Port: {self.local_port}",
@@ -276,7 +302,7 @@ class PeerWireGUI:
             padx=10,
             pady=4,
         )
-        self.status_badge.pack(side="right", padx=(10, 0))
+        self.status_badge.pack(side="right", padx=(8, 0))
 
         # RGB Color Customizer Button
         self.btn_toggle_rgb = tk.Button(
@@ -294,52 +320,55 @@ class PeerWireGUI:
         self.btn_toggle_rgb.pack(side="right")
 
     def _build_sidebar(self):
-        sidebar = tk.Frame(self.body_frame, bg=self.panel_bg, width=220, padx=12, pady=12)
+        sidebar = tk.Frame(self.body_frame, bg=self.panel_bg, width=250, padx=12, pady=12)
         sidebar.pack(side="left", fill="y")
         sidebar.pack_propagate(False)
 
-        # Channels Section
-        tk.Label(sidebar, text="CHANNELS", font=("Segoe UI", 9, "bold"), fg=self.text_dim, bg=self.panel_bg).pack(anchor="w", pady=(0, 6))
+        # Find Friends Section
+        tk.Label(sidebar, text="FIND FRIENDS BY USERNAME", font=("Segoe UI", 9, "bold"), fg=self.text_dim, bg=self.panel_bg).pack(anchor="w", pady=(0, 4))
+        search_row = tk.Frame(sidebar, bg=self.panel_bg)
+        search_row.pack(fill="x", pady=(0, 4))
+        self.entry_friend_search = tk.Entry(search_row, font=("Segoe UI", 9), bg="#11111B", fg="white", insertbackground="white", relief="flat")
+        self.entry_friend_search.pack(side="left", fill="x", expand=True, padx=(0, 4), ipady=3)
+        self.entry_friend_search.bind("<Return>", lambda e: self._search_friends())
+        tk.Button(search_row, text="Find", font=("Segoe UI", 8, "bold"), bg=self.accent_color, fg="white", relief="flat", padx=6, command=self._search_friends).pack(side="left", padx=(0, 2))
+        tk.Button(search_row, text="Add", font=("Segoe UI", 8, "bold"), bg="#059669", fg="white", relief="flat", padx=6, command=self._add_selected_or_typed_friend).pack(side="left")
 
-        self.channels_listbox = tk.Listbox(
-            sidebar,
-            font=("Segoe UI", 10),
-            bg="#11111B",
-            fg=self.text_light,
-            selectbackground=self.accent_color,
-            selectforeground="white",
-            relief="flat",
-            height=3,
+        self.search_listbox = tk.Listbox(
+            sidebar, font=("Segoe UI", 9), bg="#11111B", fg=self.text_light,
+            selectbackground="#45475A", selectforeground="white", relief="flat", height=4,
         )
-        for room in ["#general", "#study-group", "#announcements"]:
-            self.channels_listbox.insert(tk.END, room)
-        self.channels_listbox.select_set(0)
-        self.channels_listbox.pack(fill="x", pady=(0, 16))
-        self.channels_listbox.bind("<<ListboxSelect>>", self._on_room_select)
+        self.search_listbox.pack(fill="x", pady=(0, 10))
 
-        # Users Section
-        tk.Label(sidebar, text="ONLINE PEERS", font=("Segoe UI", 9, "bold"), fg=self.text_dim, bg=self.panel_bg).pack(anchor="w", pady=(0, 6))
-
-        self.users_listbox = tk.Listbox(
-            sidebar,
-            font=("Segoe UI", 10),
-            bg="#11111B",
-            fg="#A6E3A1",
-            selectbackground="#45475A",
-            selectforeground="white",
-            relief="flat",
+        # Friend Requests Section
+        tk.Label(sidebar, text="FRIEND REQUESTS", font=("Segoe UI", 9, "bold"), fg=self.text_dim, bg=self.panel_bg).pack(anchor="w", pady=(0, 4))
+        self.requests_listbox = tk.Listbox(
+            sidebar, font=("Segoe UI", 9), bg="#11111B", fg="#FAB387",
+            selectbackground="#45475A", selectforeground="white", relief="flat", height=4,
         )
-        self.users_listbox.pack(fill="both", expand=True, pady=(0, 12))
-        self.users_listbox.bind("<Double-Button-1>", self._on_user_double_click)
+        self.requests_listbox.pack(fill="x", pady=(0, 4))
+        req_btns = tk.Frame(sidebar, bg=self.panel_bg)
+        req_btns.pack(fill="x", pady=(0, 12))
+        tk.Button(req_btns, text="Accept", font=("Segoe UI", 8, "bold"), bg="#059669", fg="white", relief="flat", command=lambda: self._respond_friend(True)).pack(side="left", expand=True, fill="x", padx=(0, 2))
+        tk.Button(req_btns, text="Decline", font=("Segoe UI", 8, "bold"), bg="#DC2626", fg="white", relief="flat", command=lambda: self._respond_friend(False)).pack(side="left", expand=True, fill="x", padx=(2, 0))
+
+        # Friends List Section
+        tk.Label(sidebar, text="FRIENDS (Click to Chat)", font=("Segoe UI", 9, "bold"), fg=self.text_dim, bg=self.panel_bg).pack(anchor="w", pady=(0, 4))
+        self.friends_listbox = tk.Listbox(
+            sidebar, font=("Segoe UI", 10), bg="#11111B", fg="#A6E3A1",
+            selectbackground=self.accent_color, selectforeground="white", relief="flat",
+        )
+        self.friends_listbox.pack(fill="both", expand=True, pady=(0, 10))
+        self.friends_listbox.bind("<<ListboxSelect>>", self._on_friend_select)
 
         # Help hint
         hint = tk.Label(
             sidebar,
-            text="Double-click a user to send a private DM.",
+            text="Private 1-to-1 chat only. Select a friend above to message.",
             font=("Segoe UI", 8),
             fg=self.text_dim,
             bg=self.panel_bg,
-            wraplength=190,
+            wraplength=220,
             justify="left",
         )
         hint.pack(side="bottom", anchor="w")
@@ -348,10 +377,10 @@ class PeerWireGUI:
         chat_container = tk.Frame(self.body_frame, bg=self.bg_dark, padx=14, pady=12)
         chat_container.pack(side="right", fill="both", expand=True)
 
-        # Room Title Header
+        # Active Chat Title Header
         self.room_title_label = tk.Label(
             chat_container,
-            text=f"#general",
+            text="Select a friend to chat",
             font=("Segoe UI", 14, "bold"),
             fg=self.text_light,
             bg=self.bg_dark,
@@ -569,7 +598,7 @@ class PeerWireGUI:
 
         # Update UI accent elements dynamically
         self.btn_send.config(bg=hex_color)
-        self.channels_listbox.config(selectbackground=hex_color)
+        self.friends_listbox.config(selectbackground=hex_color)
         self.entry_message.config(highlightcolor=hex_color)
         self.chat_display.tag_config("self", foreground=hex_color)
 
@@ -594,10 +623,13 @@ class PeerWireGUI:
             self._handle_slash_command(text)
             return
 
-        # Regular broadcast message to current channel
+        if not self.active_friend:
+            self._append_message("SYSTEM:", " Select a friend from the sidebar first to send a 1-to-1 message.", "system")
+            return
+
         send_message(self.sock, {
-            "type": MSG_BROADCAST,
-            "room": self.current_room,
+            "type": MSG_DIRECT,
+            "target": self.active_friend,
             "content": text,
         })
 
@@ -607,7 +639,7 @@ class PeerWireGUI:
 
         if cmd == "/msg" or cmd == "/dm":
             if len(parts) < 3:
-                self._append_message("SYSTEM", "Usage: /msg <username> <message>", "system")
+                self._append_message("SYSTEM:", " Usage: /msg <friend> <message>", "system")
                 return
             target = parts[1]
             content = parts[2]
@@ -617,55 +649,108 @@ class PeerWireGUI:
                 "content": content,
             })
 
-        elif cmd == "/join":
-            if len(parts) < 2:
-                self._append_message("SYSTEM", "Usage: /join <#room-name>", "system")
-                return
-            room = parts[1]
-            if not room.startswith("#"):
-                room = "#" + room
-            self.current_room = room
-            self.room_title_label.config(text=room)
-            send_message(self.sock, {"type": MSG_ROOM_JOIN, "room": room})
+        elif cmd == "/find":
+            query = cmd_text[5:].strip()
+            send_message(self.sock, {"type": MSG_USER_SEARCH, "query": query})
 
-        elif cmd == "/users":
-            send_message(self.sock, {"type": MSG_USER_LIST})
+        elif cmd == "/add":
+            if len(parts) < 2:
+                self._append_message("SYSTEM:", " Usage: /add <username>", "system")
+                return
+            send_message(self.sock, {"type": MSG_FRIEND_REQUEST, "target": parts[1]})
+
+        elif cmd in ("/accept", "/decline"):
+            if len(parts) < 2:
+                self._append_message("SYSTEM:", f" Usage: {cmd} <username>", "system")
+                return
+            send_message(self.sock, {"type": MSG_FRIEND_RESPOND, "requester": parts[1], "accept": cmd == "/accept"})
+
+        elif cmd == "/friends":
+            send_message(self.sock, {"type": MSG_FRIEND_LIST})
 
         elif cmd == "/quit" or cmd == "/exit":
-            self.on_closing()
+            self._quit_to_login()
 
         elif cmd == "/help":
             help_text = (
                 "--- PeerWire Commands ---\n"
-                "/msg <user> <text> : Send private direct message\n"
-                "/join <#channel>   : Switch channel\n"
-                "/users             : Refresh online users list\n"
-                "/quit              : Cleanly disconnect from server\n"
-                "Or simply type and press Enter to chat in the active channel!"
+                "/find <name>       : Search registered users by username\n"
+                "/add <user>        : Send a friend request\n"
+                "/accept <user>     : Accept an incoming friend request\n"
+                "/decline <user>    : Decline an incoming friend request\n"
+                "/friends           : Refresh friends and requests\n"
+                "/msg <user> <text> : Send private 1-to-1 message\n"
+                "/quit              : Return to login screen"
             )
-            self._append_message("SYSTEM", help_text, "system")
+            self._append_message("SYSTEM:", "\n" + help_text, "system")
         else:
-            self._append_message("SYSTEM", f"Unknown command '{cmd}'. Type /help for list.", "system")
+            self._append_message("SYSTEM:", f" Unknown command '{cmd}'. Type /help for list.", "system")
 
-    def _on_room_select(self, event):
-        selection = self.channels_listbox.curselection()
-        if selection:
-            room = self.channels_listbox.get(selection[0])
-            if room != self.current_room:
-                self.current_room = room
-                self.room_title_label.config(text=room)
-                send_message(self.sock, {"type": MSG_ROOM_JOIN, "room": room})
+    def _search_friends(self):
+        if self.sock and self.connected:
+            query = self.entry_friend_search.get().strip()
+            send_message(self.sock, {"type": MSG_USER_SEARCH, "query": query})
 
-    def _on_user_double_click(self, event):
-        selection = self.users_listbox.curselection()
-        if selection:
-            entry = self.users_listbox.get(selection[0])
-            # entry is formatted as "Alice (Port 52182)"
-            target = entry.split(" ")[0]
-            if target != self.username:
-                self.entry_message.delete(0, tk.END)
-                self.entry_message.insert(0, f"/msg {target} ")
-                self.entry_message.focus()
+    def _add_selected_or_typed_friend(self):
+        if not (self.sock and self.connected):
+            return
+        target = ""
+        sel = self.search_listbox.curselection()
+        if sel:
+            entry = self.search_listbox.get(sel[0])
+            target = entry.split(" ")[0].strip()
+        if not target:
+            target = self.entry_friend_search.get().strip()
+        if not target:
+            messagebox.showinfo("Find Friends", "Search and select a user, or type a username to send a friend request.")
+            return
+        send_message(self.sock, {"type": MSG_FRIEND_REQUEST, "target": target})
+
+    def _respond_friend(self, accept: bool):
+        if not self.sock or not self.connected:
+            return
+        sel = self.requests_listbox.curselection()
+        if not sel:
+            messagebox.showinfo("Friend Requests", "Select a pending request first.")
+            return
+        requester = self.requests_listbox.get(sel[0]).strip()
+        send_message(self.sock, {"type": MSG_FRIEND_RESPOND, "requester": requester, "accept": accept})
+
+    def _on_friend_select(self, event):
+        selection = self.friends_listbox.curselection()
+        if not selection:
+            return
+        entry = self.friends_listbox.get(selection[0])
+        friend_name = entry.split(" ")[0].strip()
+        if not friend_name:
+            return
+        self.active_friend = friend_name
+        status = "online" if self.friends_online.get(friend_name) else "offline"
+        self.room_title_label.config(text=f"{friend_name} ({status})")
+        self._render_active_conversation()
+        if friend_name not in self.loaded_history and self.sock and self.connected:
+            send_message(self.sock, {"type": MSG_DM_HISTORY, "peer": friend_name})
+        self.entry_message.focus()
+
+    def _render_active_conversation(self):
+        self.chat_display.config(state="normal")
+        self.chat_display.delete("1.0", tk.END)
+        if not self.active_friend:
+            self.chat_display.insert(tk.END, "Select a friend on the left to view your 1-to-1 conversation.\n", "system")
+        else:
+            msgs = self.conversations.get(self.active_friend, [])
+            if not msgs:
+                self.chat_display.insert(tk.END, f"No messages with {self.active_friend} yet.\n", "system")
+            else:
+                for m in msgs:
+                    sender = m.get("sender", "")
+                    is_self = sender.lower() == self.username.lower()
+                    label = "You" if is_self else sender
+                    tag = "self" if is_self else "dm"
+                    self.chat_display.insert(tk.END, f"[{m.get('timestamp', '')}] {label}:", tag)
+                    self.chat_display.insert(tk.END, f" {m.get('content', '')}\n", "body")
+        self.chat_display.see(tk.END)
+        self.chat_display.config(state="disabled")
 
     # --------------------------------------------------------------------------
     # BACKGROUND SOCKET RECEIVER LOOP (Thread-Safe UI Updating)
@@ -676,37 +761,44 @@ class PeerWireGUI:
             try:
                 msg = recv_message(self.sock)
                 if msg is None:
-                    # TCP FIN received
-                    self.root.after(0, self._handle_disconnect, "Server closed the connection (TCP FIN).")
+                    if not self.manual_quit:
+                        self.root.after(0, self._handle_disconnect, "Server closed the connection (TCP FIN).")
                     break
 
                 self.root.after(0, self._process_incoming_message, msg)
             except Exception as e:
-                self.root.after(0, self._handle_disconnect, f"TCP Socket Error: {e}")
+                if not self.manual_quit:
+                    self.root.after(0, self._handle_disconnect, f"TCP Socket Error: {e}")
                 break
 
     def _process_incoming_message(self, msg: dict):
         msg_type = msg.get("type")
 
-        if msg_type == MSG_BROADCAST:
-            sender = msg.get("sender")
-            content = msg.get("content")
-            timestamp = msg.get("timestamp", datetime.now().strftime("%H:%M:%S"))
-            tag = "self" if sender == self.username else "peer"
-            self._append_message(f"[{timestamp}] {sender}:", f" {content}", tag)
-
-        elif msg_type == MSG_DIRECT:
-            sender = msg.get("sender")
-            target = msg.get("target")
-            content = msg.get("content")
+        if msg_type == MSG_DIRECT:
+            sender = msg.get("sender", "")
+            target = msg.get("target", "")
+            content = msg.get("content", "")
             timestamp = msg.get("timestamp", datetime.now().strftime("%H:%M:%S"))
             is_echo = msg.get("is_echo", False)
-            
-            if is_echo:
-                header = f"[{timestamp}] [DM to {target}]:"
-            else:
-                header = f"[{timestamp}] [DM from {sender}]:"
-            self._append_message(header, f" {content}", "dm")
+            peer = target if is_echo else sender
+            if peer:
+                self.conversations.setdefault(peer, []).append({
+                    "sender": sender,
+                    "content": content,
+                    "timestamp": timestamp,
+                })
+                if self.active_friend and self.active_friend.lower() == peer.lower():
+                    self._render_active_conversation()
+                else:
+                    self._append_message("SYSTEM:", f" New message from {peer} (select {peer} in Friends to view)", "system")
+
+        elif msg_type == MSG_DM_HISTORY:
+            peer = msg.get("peer", "")
+            if peer:
+                self.conversations[peer] = msg.get("messages", [])
+                self.loaded_history.add(peer)
+                if self.active_friend and self.active_friend.lower() == peer.lower():
+                    self._render_active_conversation()
 
         elif msg_type == MSG_SYSTEM:
             content = msg.get("content", "")
@@ -715,22 +807,49 @@ class PeerWireGUI:
         elif msg_type == MSG_ERROR:
             self._append_message("ERROR:", f" {msg.get('message', '')}", "system")
 
-        elif msg_type == "HISTORY":
-            room = msg.get("room", self.current_room)
-            self._append_message("SYSTEM:", f" --- Recent history in {room} ---", "system")
-            for m in msg.get("messages", []):
-                sender = m.get("sender")
-                tag = "self" if sender == self.username else "peer"
-                self._append_message(f"[{m.get('timestamp', '')}] {sender}:", f" {m.get('content', '')}", tag)
+        elif msg_type == MSG_USER_SEARCH_RESULT:
+            results = msg.get("results", [])
+            self.search_listbox.delete(0, tk.END)
+            if not results:
+                self.search_listbox.insert(tk.END, "(no matching users)")
+            else:
+                for r in results:
+                    st = "online" if r.get("online") else "offline"
+                    self.search_listbox.insert(tk.END, f"{r['username']} ({st}, {r['status']})")
 
-        elif msg_type == MSG_USER_LIST:
-            users = msg.get("users", [])
-            self.users_listbox.delete(0, tk.END)
-            for u in users:
-                uname = u.get("username")
-                port = u.get("port")
-                display = f"{uname} (Port {port})" if uname != self.username else f"{uname} (You)"
-                self.users_listbox.insert(tk.END, display)
+        elif msg_type == MSG_FRIEND_LIST:
+            self.requests_listbox.delete(0, tk.END)
+            for req in msg.get("incoming", []):
+                self.requests_listbox.insert(tk.END, req)
+            self.friends_listbox.delete(0, tk.END)
+            self.friends_online = {}
+            for f in msg.get("friends", []):
+                status = "online" if f.get("online") else "offline"
+                self.friends_online[f["username"]] = bool(f.get("online"))
+                self.friends_listbox.insert(tk.END, f"{f['username']} ({status})")
+            if self.active_friend:
+                st = "online" if self.friends_online.get(self.active_friend) else "offline"
+                self.room_title_label.config(text=f"{self.active_friend} ({st})")
+
+    def _quit_to_login(self):
+        self.manual_quit = True
+        self.connected = False
+        if self.sock:
+            try:
+                send_message(self.sock, {"type": MSG_DISCONNECT})
+                self.sock.close()
+            except OSError:
+                pass
+            self.sock = None
+        if hasattr(self, "rgb_window") and self.rgb_window and self.rgb_window.winfo_exists():
+            self.rgb_window.destroy()
+        if hasattr(self, "main_container") and self.main_container.winfo_exists():
+            self.main_container.destroy()
+        self.username = ""
+        self.active_friend = None
+        self.conversations = {}
+        self.loaded_history = set()
+        self._build_login_screen()
 
     def _append_message(self, header: str, body: str, tag: str):
         self.chat_display.config(state="normal")

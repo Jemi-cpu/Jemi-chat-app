@@ -7,7 +7,7 @@ Features:
 - Dual-threaded design:
   * Thread 1 (Background): Reads incoming TCP frames via recv_message() and prints to stdout.
   * Thread 2 (Main): Captures user input from stdin and sends frames via send_message().
-- Supports commands: /msg, /join, /users, /help, /quit
+- Supports commands: /find, /add, /accept, /decline, /friends, /chat, /msg, /help, /quit
 """
 
 import argparse
@@ -29,14 +29,17 @@ from protocol import (
     MSG_LOGIN,
     MSG_REGISTER_ACK,
     MSG_REGISTER_FAIL,
-    MSG_BROADCAST,
     MSG_DIRECT,
-    MSG_ROOM_JOIN,
-    MSG_USER_LIST,
     MSG_SYSTEM,
     MSG_DISCONNECT,
     MSG_ERROR,
     MSG_PONG,
+    MSG_USER_SEARCH,
+    MSG_USER_SEARCH_RESULT,
+    MSG_FRIEND_REQUEST,
+    MSG_FRIEND_RESPOND,
+    MSG_FRIEND_LIST,
+    MSG_DM_HISTORY,
 )
 
 
@@ -54,14 +57,7 @@ def receiver_loop(sock: socket.socket, stop_event: threading.Event, my_username:
             m_type = msg.get("type")
             ts = msg.get("timestamp", datetime.now().strftime("%H:%M:%S"))
 
-            if m_type == MSG_BROADCAST:
-                sender = msg.get("sender")
-                content = msg.get("content")
-                room = msg.get("room", "#general")
-                if sender != my_username:
-                    print(f"\n[{ts}] [{room}] {sender}: {content}\n> ", end="", flush=True)
-
-            elif m_type == MSG_DIRECT:
+            if m_type == MSG_DIRECT:
                 sender = msg.get("sender")
                 target = msg.get("target")
                 content = msg.get("content")
@@ -70,6 +66,15 @@ def receiver_loop(sock: socket.socket, stop_event: threading.Event, my_username:
                     print(f"\n[{ts}] [DM to {target}]: {content}\n> ", end="", flush=True)
                 else:
                     print(f"\n[{ts}] [DM from {sender}]: {content}\n> ", end="", flush=True)
+
+            elif m_type == MSG_DM_HISTORY:
+                peer = msg.get("peer", "")
+                lines = [
+                    f"  [{m.get('timestamp', '')}] {m.get('sender')}: {m.get('content')}"
+                    for m in msg.get("messages", [])
+                ]
+                if lines:
+                    print(f"\n[*] Chat history with {peer}:\n" + "\n".join(lines) + "\n> ", end="", flush=True)
 
             elif m_type == MSG_SYSTEM:
                 content = msg.get("content")
@@ -81,11 +86,25 @@ def receiver_loop(sock: socket.socket, stop_event: threading.Event, my_username:
             elif m_type == MSG_PONG:
                 print("\n[*] PONG received\n> ", end="", flush=True)
 
-            elif m_type == "HISTORY":
-                room = msg.get("room", "#general")
-                lines = [f"  [{m.get('timestamp', '')}] {m.get('sender')}: {m.get('content')}" for m in msg.get("messages", [])]
-                if lines:
-                    print(f"\n[*] Recent history in {room}:\n" + "\n".join(lines) + "\n> ", end="", flush=True)
+            elif m_type == MSG_USER_SEARCH_RESULT:
+                results = msg.get("results", [])
+                if not results:
+                    print("\n[Search]: No matching users found.\n> ", end="", flush=True)
+                else:
+                    items = [f"{r['username']} ({'online' if r.get('online') else 'offline'}, {r['status']})" for r in results]
+                    print(f"\n[Search Results]: {', '.join(items)}\n> ", end="", flush=True)
+
+            elif m_type == MSG_FRIEND_LIST:
+                friends = [f"{f['username']} ({'online' if f.get('online') else 'offline'})" for f in msg.get("friends", [])]
+                inc = msg.get("incoming", [])
+                out = msg.get("outgoing", [])
+                print(
+                    f"\n[Friends]: {', '.join(friends) or 'none'} | "
+                    f"[Incoming Requests]: {', '.join(inc) or 'none'} | "
+                    f"[Sent]: {', '.join(out) or 'none'}\n> ",
+                    end="",
+                    flush=True,
+                )
 
             elif m_type == MSG_USER_LIST:
                 users = msg.get("users", [])
@@ -171,7 +190,7 @@ def main():
     )
     recv_thread.start()
 
-    current_room = "#general"
+    active_friend = None
     aborted = False
 
     try:
@@ -211,31 +230,54 @@ def main():
                         "content": parts[2],
                     })
 
-                elif cmd == "/join":
+                elif cmd == "/chat":
                     if len(parts) < 2:
-                        print("[!] Usage: /join <room>")
+                        print("[!] Usage: /chat <friend_username>")
                         continue
-                    room = parts[1] if parts[1].startswith("#") else "#" + parts[1]
-                    current_room = room
-                    send_message(sock, {"type": MSG_ROOM_JOIN, "room": room})
+                    active_friend = parts[1]
+                    send_message(sock, {"type": MSG_DM_HISTORY, "peer": active_friend})
+                    print(f"[*] Switched 1-to-1 chat to {active_friend}.")
 
-                elif cmd == "/users":
-                    send_message(sock, {"type": MSG_USER_LIST})
+                elif cmd == "/find":
+                    query = user_input[5:].strip()
+                    send_message(sock, {"type": MSG_USER_SEARCH, "query": query})
+
+                elif cmd == "/add":
+                    if len(parts) < 2:
+                        print("[!] Usage: /add <username>")
+                        continue
+                    send_message(sock, {"type": MSG_FRIEND_REQUEST, "target": parts[1]})
+
+                elif cmd in ("/accept", "/decline"):
+                    if len(parts) < 2:
+                        print(f"[!] Usage: {cmd} <username>")
+                        continue
+                    send_message(sock, {"type": MSG_FRIEND_RESPOND, "requester": parts[1], "accept": cmd == "/accept"})
+
+                elif cmd == "/friends":
+                    send_message(sock, {"type": MSG_FRIEND_LIST})
 
                 elif cmd == "/help":
                     print("\nCommands:")
+                    print("  /find <query>         : Search registered users by username")
+                    print("  /add <username>       : Send a friend request")
+                    print("  /accept <username>    : Accept a friend request")
+                    print("  /decline <username>   : Decline a friend request")
+                    print("  /friends              : Show friends and pending requests")
+                    print("  /chat <username>      : Select friend for 1-to-1 chat")
                     print("  /msg <user> <message> : Send private message")
-                    print("  /join <#room>         : Switch channel")
-                    print("  /users                : List online users")
                     print("  /ping                 : Send PING, expect PONG")
                     print("  /quit                 : Disconnect cleanly (FIN)")
                     print("  /crash                : Abort the connection (RST), for Experiment 3\n")
                 else:
                     print(f"[!] Unknown command '{cmd}'. Type /help for options.")
             else:
+                if not active_friend:
+                    print("[!] Select a friend first with /chat <username> or send /msg <username> <message>.")
+                    continue
                 send_message(sock, {
-                    "type": MSG_BROADCAST,
-                    "room": current_room,
+                    "type": MSG_DIRECT,
+                    "target": active_friend,
                     "content": user_input,
                 })
     except (KeyboardInterrupt, EOFError):

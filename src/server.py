@@ -62,6 +62,12 @@ from protocol import (  # noqa: E402
     MSG_PING,
     MSG_PONG,
     MSG_HISTORY,
+    MSG_USER_SEARCH,
+    MSG_USER_SEARCH_RESULT,
+    MSG_FRIEND_REQUEST,
+    MSG_FRIEND_RESPOND,
+    MSG_FRIEND_LIST,
+    MSG_DM_HISTORY,
 )
 
 SEND_TIMEOUT_SECONDS = 5      # a client that stops reading is dropped after this
@@ -316,9 +322,9 @@ class PeerWireServer:
         })
         action = "REGISTERED" if mtype == MSG_REGISTER else "LOGGED IN"
         logger.info(f"[{action}] '{name}' on {addr[0]}:{addr[1]}")
-        self._send_room_history(sock, "#general")
-        self._broadcast_system(f"-> {name} joined #general", room="#general")
+        self._send_friend_list(name)
         self._push_user_list()
+        self._notify_friends_presence(name)
         return name
 
     # -------------------------------------------------------------- routing
@@ -367,6 +373,32 @@ class PeerWireServer:
             self._change_room(sender, room)
         elif mtype == MSG_USER_LIST:
             self._send_user_list(sender)
+        elif mtype == MSG_USER_SEARCH:
+            query = msg.get("query", "")
+            if not isinstance(query, str):
+                self._error(sender, "'query' must be a string")
+                return
+            self._handle_user_search(sender, query)
+        elif mtype == MSG_FRIEND_REQUEST:
+            target = msg.get("target")
+            if not isinstance(target, str) or not target.strip():
+                self._error(sender, "'target' must be a username")
+                return
+            self._handle_friend_request(sender, target)
+        elif mtype == MSG_FRIEND_RESPOND:
+            requester = msg.get("requester")
+            if not isinstance(requester, str) or not requester.strip():
+                self._error(sender, "'requester' must be a username")
+                return
+            self._handle_friend_respond(sender, requester, bool(msg.get("accept", False)))
+        elif mtype == MSG_FRIEND_LIST:
+            self._send_friend_list(sender)
+        elif mtype == MSG_DM_HISTORY:
+            peer = msg.get("peer")
+            if not isinstance(peer, str) or not peer.strip():
+                self._error(sender, "'peer' must be a username")
+                return
+            self._send_dm_history(sender, peer.strip())
         elif mtype == MSG_PING:
             with self.lock:
                 s = self.clients.get(sender)
@@ -407,21 +439,34 @@ class PeerWireServer:
         logger.info(f"[{room}] message from '{sender}' ({len(content)} chars) "
                     f"to {len(targets)} client(s)")
 
+    def _send_dm_history(self, sender: str, peer: str) -> None:
+        acct = self.db.get_user(peer)
+        canonical_peer = acct["username"] if acct else peer
+        msgs = self.db.get_direct_messages(sender, canonical_peer, limit=40)
+        with self.lock:
+            s = self.clients.get(sender)
+        if s:
+            self._send(s, {"type": MSG_DM_HISTORY, "peer": canonical_peer, "messages": msgs})
+
     def _send_direct_message(self, sender: str, target: str, content: str):
         ts = datetime.now().strftime("%H:%M:%S")
+        acct = self.db.get_user(target)
+        canonical_target = acct["username"] if acct else target
         with self.lock:
-            target_s = self.clients.get(target)
+            target_s = self.clients.get(canonical_target)
             sender_s = self.clients.get(sender)
-        if not target_s:
+        if not acct and not target_s:
             if sender_s:
-                self._send(sender_s, {"type": MSG_SYSTEM, "content": f"User '{target}' is not online."})
+                self._send(sender_s, {"type": MSG_SYSTEM, "content": f"User '{target}' does not exist."})
             return
-        payload = {"type": MSG_DIRECT, "sender": sender, "target": target,
+        self.db.save_direct_message(sender, canonical_target, content, ts)
+        payload = {"type": MSG_DIRECT, "sender": sender, "target": canonical_target,
                    "content": content, "timestamp": ts}
-        self._send(target_s, payload)
+        if target_s:
+            self._send(target_s, payload)
         if sender_s and sender_s is not target_s:
             self._send(sender_s, dict(payload, is_echo=True))
-        logger.info(f"[DM] '{sender}' -> '{target}' ({len(content)} chars)")
+        logger.info(f"[DM] '{sender}' -> '{canonical_target}' ({len(content)} chars)")
 
     def _change_room(self, username: str, new_room: str):
         with self.lock:
@@ -459,14 +504,104 @@ class PeerWireServer:
         if s:
             self._send(s, {"type": MSG_USER_LIST, "users": self._user_list()})
 
+    def _build_friend_payload(self, username: str) -> dict:
+        data = self.db.get_friends_and_requests(username)
+        with self.lock:
+            online_map = {u.lower(): s for u, s in self.clients.items()}
+        friends = []
+        for fname in data["friends"]:
+            sess = online_map.get(fname.lower())
+            friends.append({
+                "username": fname,
+                "online": sess is not None,
+                "port": sess.addr[1] if sess else None,
+            })
+        return {
+            "type": MSG_FRIEND_LIST,
+            "friends": friends,
+            "incoming": data["incoming"],
+            "outgoing": data["outgoing"],
+        }
+
+    def _send_friend_list(self, username: str) -> None:
+        with self.lock:
+            s = self.clients.get(username)
+        if s:
+            self._send(s, self._build_friend_payload(username))
+
+    def _notify_friends_presence(self, username: str) -> None:
+        if not self.is_running:
+            return
+        try:
+            data = self.db.get_friends_and_requests(username)
+        except Exception:
+            return
+        for fname in data["friends"]:
+            self._send_friend_list(fname)
+
+    def _handle_user_search(self, sender: str, query: str) -> None:
+        results = self.db.search_users(query, sender, limit=15)
+        with self.lock:
+            online_keys = {u.lower() for u in self.clients}
+            s = self.clients.get(sender)
+        for r in results:
+            r["online"] = r["username"].lower() in online_keys
+        if s:
+            self._send(s, {"type": MSG_USER_SEARCH_RESULT, "query": query, "results": results})
+
+    def _handle_friend_request(self, sender: str, target: str) -> None:
+        ok, info = self.db.send_friend_request(sender, target)
+        with self.lock:
+            sender_s = self.clients.get(sender)
+        if not ok:
+            if sender_s:
+                self._send(sender_s, {"type": MSG_SYSTEM, "content": info})
+            return
+
+        kind, canonical_target = info.split(":", 1)
+        with self.lock:
+            target_s = self.clients.get(canonical_target)
+        if kind == "accepted_mutual":
+            if sender_s:
+                self._send(sender_s, {"type": MSG_SYSTEM, "content": f"You and {canonical_target} are now friends!"})
+            if target_s:
+                self._send(target_s, {"type": MSG_SYSTEM, "content": f"You and {sender} are now friends!"})
+        else:
+            if sender_s:
+                self._send(sender_s, {"type": MSG_SYSTEM, "content": f"Friend request sent to {canonical_target}."})
+            if target_s:
+                self._send(target_s, {"type": MSG_SYSTEM, "content": f"Friend request received from {sender}! Accept or decline in Friends."})
+        self._send_friend_list(sender)
+        self._send_friend_list(canonical_target)
+
+    def _handle_friend_respond(self, recipient: str, requester: str, accept: bool) -> None:
+        ok, info = self.db.respond_friend_request(recipient, requester, accept)
+        with self.lock:
+            rec_s = self.clients.get(recipient)
+        if not ok:
+            if rec_s:
+                self._send(rec_s, {"type": MSG_SYSTEM, "content": info})
+            return
+
+        canonical_req = info
+        with self.lock:
+            req_s = self.clients.get(canonical_req)
+        verb = "accepted" if accept else "declined"
+        if rec_s:
+            self._send(rec_s, {"type": MSG_SYSTEM, "content": f"You {verb} {canonical_req}'s friend request."})
+        if req_s:
+            self._send(req_s, {"type": MSG_SYSTEM, "content": f"{recipient} {verb} your friend request."})
+        self._send_friend_list(recipient)
+        self._send_friend_list(canonical_req)
+
     def _remove_client(self, username: str):
         with self.lock:
             s = self.clients.pop(username, None)
         if s:
             logger.info(f"[CLEANUP] '{username}' removed from registry "
                         f"({len(self.clients)} client(s) remain)")
-            self._broadcast_system(f"<- {username} has disconnected.", room=s.room)
             self._push_user_list()
+            self._notify_friends_presence(username)
 
     # ------------------------------------------------------------- shutdown
     def shutdown(self):
@@ -489,6 +624,9 @@ class PeerWireServer:
             except OSError:
                 pass
             self.server_sock = None
+        time_to_wait = 0.05
+        import time
+        time.sleep(time_to_wait)
         self.db.close()
         logger.info("PeerWire server stopped.")
 
