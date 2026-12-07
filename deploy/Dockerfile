@@ -6,9 +6,9 @@ WORKDIR /app
 # Copy application files
 COPY src/ /app/src/
 
-# Expose standard TCP socket port
-EXPOSE 5000
+# Expose raw TCP socket port (5000) and HTTP/WebSocket web interface port (8080)
+EXPOSE 5000 8080
 
 ENV PYTHONUNBUFFERED=1
 
-CMD ["python", "src/server.py", "5000"]
+CMD ["python", "src/start_cloud.py"]
